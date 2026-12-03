@@ -126,9 +126,27 @@ pub enum PendingAction {
         view: View,
         targets: Vec<mark::Target>,
     },
+    /// One compose project op behind a confirm (single `down`).
+    ComposeRun {
+        verb: String,
+        project: String,
+        files: Vec<String>,
+    },
+    /// Marked compose projects (m/M/U/T) behind one confirm.
+    ComposeBatch {
+        verb: String, // "up" | "down" | "stop" | "start" | "restart" | "pull"
+        targets: Vec<ComposeTarget>,
+    },
     PruneImages,
     /// ≈ `docker system prune -a` (no volumes).
     SystemPrune,
+}
+
+/// One marked compose project: the project label plus the config files
+/// recorded on its containers (needed to re-run `compose` against it).
+pub struct ComposeTarget {
+    pub project: String,
+    pub files: Vec<String>,
 }
 
 pub struct Confirm {
@@ -495,6 +513,9 @@ impl App {
                 }
                 self.status = summary;
                 self.refresh();
+                // stopping containers/down-ing projects changes the meta
+                // picture too (Compose tab visibility, swarm tabs)
+                self.refresh_meta();
             }
         }
     }
@@ -956,7 +977,7 @@ impl App {
             }
             let n = targets.len();
             self.confirm = Some(Confirm {
-                prompt: format!("{verb} {n} containers?"),
+                prompt: format!("{verb} {n} containers"),
                 action: PendingAction::Batch {
                     verb: verb.to_string(),
                     view: self.view,
@@ -1019,7 +1040,7 @@ impl App {
                 }
             };
             self.confirm = Some(Confirm {
-                prompt: format!("remove {n} {plural}?"),
+                prompt: format!("remove {n} {plural}"),
                 action: PendingAction::Batch {
                     verb: "delete".into(),
                     view: self.view,
@@ -1111,6 +1132,154 @@ impl App {
                 verb,
                 summary,
                 remove_marks,
+            });
+        });
+    }
+
+    // ---- compose lifecycle (CLI fork, see docker::compose_action) -------
+
+    /// Enter/stopped-project verbs for the Compose view. Marks non-empty →
+    /// one confirm, then sequential CLI runs per project; otherwise the
+    /// selected project (single `down` confirms, the rest run right away).
+    fn compose_action(&mut self, verb: &str) {
+        if self.view != View::Compose {
+            self.status = format!("{verb}: only in Compose view");
+            return;
+        }
+        if !self.marked.is_empty() {
+            let targets: Vec<ComposeTarget> = self
+                .items
+                .iter()
+                .filter(|it| self.marked.contains(&it.id))
+                .map(|it| ComposeTarget {
+                    project: it.id.clone(),
+                    files: docker::compose_files(it),
+                })
+                .collect();
+            if targets.is_empty() {
+                mark::retain_existing(&mut self.marked, &self.items);
+                self.status = format!("{verb}: marked rows gone — marks cleared");
+                return;
+            }
+            if verb == "up" {
+                // without a recorded file, compose would fall back to
+                // ./compose.yaml in d9cker's cwd — refuse instead
+                if let Some(t) = targets.iter().find(|t| t.files.is_empty()) {
+                    self.status = format!("up: no compose file recorded for '{}'", t.project);
+                    return;
+                }
+            }
+            let n = targets.len();
+            self.confirm = Some(Confirm {
+                prompt: format!("{verb} {n} projects"),
+                action: PendingAction::ComposeBatch {
+                    verb: verb.to_string(),
+                    targets,
+                },
+            });
+            return;
+        }
+        let Some(it) = self.selected_item() else {
+            return;
+        };
+        let files = docker::compose_files(it);
+        let project = it.id.clone();
+        if verb == "up" && files.is_empty() {
+            self.status = format!("up: no compose file recorded for '{project}'");
+            return;
+        }
+        if verb == "down" {
+            self.confirm = Some(Confirm {
+                prompt: format!("down '{project}'"),
+                action: PendingAction::ComposeRun {
+                    verb: "down".into(),
+                    project,
+                    files,
+                },
+            });
+            return;
+        }
+        self.run_compose(verb.to_string(), project, files);
+    }
+
+    fn run_compose(&mut self, verb: String, project: String, files: Vec<String>) {
+        if self.docker_or_warn().is_none() {
+            return;
+        }
+        let host = match contexts::resolve_host(&self.context) {
+            Ok(h) => h,
+            Err(e) => {
+                self.status = format!("⚠ {e}");
+                return;
+            }
+        };
+        let context = self.context.clone();
+        self.status = format!("{verb} {project}…");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let msg = match docker::compose_action(&context, &host, &verb, &project, &files).await
+            {
+                // BatchDone (not Info): it also triggers refresh_meta, so the
+                // Compose tab hides itself once `down` empties the engine
+                Ok(()) => {
+                    let summary = format!("{verb} {project} ✓");
+                    Msg::BatchDone {
+                        verb,
+                        summary,
+                        remove_marks: Vec::new(),
+                    }
+                }
+                Err(e) => Msg::Error(format!("{verb} {project}: {e}")),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn run_compose_batch(&mut self, verb: String, targets: Vec<ComposeTarget>) {
+        let n = targets.len();
+        if self.docker_or_warn().is_none() {
+            return;
+        }
+        let host = match contexts::resolve_host(&self.context) {
+            Ok(h) => h,
+            Err(e) => {
+                self.status = format!("⚠ {e}");
+                return;
+            }
+        };
+        let context = self.context.clone();
+        self.status = format!("{verb} 0/{n}…");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut ok = 0usize;
+            let mut first_err: Option<String> = None;
+            for (i, t) in targets.iter().enumerate() {
+                let _ = tx.send(Msg::Status(format!("{verb} {}/{n} {}…", i + 1, t.project)));
+                match docker::compose_action(&context, &host, &verb, &t.project, &t.files).await {
+                    Ok(()) => ok += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{}: {e}", t.project));
+                        }
+                    }
+                }
+            }
+            let fail = n - ok;
+            let summary = if fail == 0 {
+                format!("{verb} {ok}/{n} ✓")
+            } else {
+                format!(
+                    "{verb} {ok}/{n} ✓ ({fail} failed{})",
+                    first_err
+                        .as_ref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                )
+            };
+            let _ = tx.send(Msg::BatchDone {
+                verb,
+                summary,
+                remove_marks: Vec::new(),
             });
         });
     }
@@ -1352,6 +1521,12 @@ impl App {
                             PendingAction::Batch { verb, view, targets } => {
                                 self.run_batch(verb, view, targets)
                             }
+                            PendingAction::ComposeRun { verb, project, files } => {
+                                self.run_compose(verb, project, files)
+                            }
+                            PendingAction::ComposeBatch { verb, targets } => {
+                                self.run_compose_batch(verb, targets)
+                            }
                             PendingAction::PruneImages => self.do_prune_images(),
                             PendingAction::SystemPrune => self.do_system_prune(),
                         }
@@ -1420,7 +1595,13 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.move_sel(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_sel(-1),
             KeyCode::Char('d') => self.move_sel(self.half_page() as isize),
-            KeyCode::Char('u') => self.move_sel(-(self.half_page() as isize)),
+            KeyCode::Char('u') => {
+                if self.view == View::Compose {
+                    self.compose_action("up");
+                } else {
+                    self.move_sel(-(self.half_page() as isize));
+                }
+            }
             KeyCode::PageDown => self.move_sel(self.page_size as isize),
             KeyCode::PageUp => self.move_sel(-(self.page_size as isize)),
             KeyCode::Char('g') | KeyCode::Home => {
@@ -1486,15 +1667,38 @@ impl App {
                     self.status = "a: only in Containers (all/running)".into();
                 }
             }
-            KeyCode::Char('s') => self.action("stop"),
-            KeyCode::Char('r') => self.action("restart"),
-            KeyCode::Char('S') => self.action("start"),
+            KeyCode::Char('s') => match self.view {
+                View::Compose => self.compose_action("stop"),
+                _ => self.action("stop"),
+            },
+            KeyCode::Char('r') => match self.view {
+                View::Compose => self.compose_action("restart"),
+                _ => self.action("restart"),
+            },
+            KeyCode::Char('S') => match self.view {
+                View::Compose => self.compose_action("start"),
+                _ => self.action("start"),
+            },
             KeyCode::Char('p') => {
                 if self.selected_item().is_some() {
                     self.mode = Mode::Peek;
                 }
             }
             KeyCode::Char('x') => self.delete_selected(),
+            KeyCode::Char('D') => {
+                if self.view == View::Compose {
+                    self.compose_action("down");
+                } else {
+                    self.status = "D: only in Compose (down)".into();
+                }
+            }
+            KeyCode::Char('P') => {
+                if self.view == View::Compose {
+                    self.compose_action("pull");
+                } else {
+                    self.status = "P: only in Compose (pull)".into();
+                }
+            }
             KeyCode::Char('+') | KeyCode::Char('=') => self.scale(1),
             KeyCode::Char('-') => self.scale(-1),
             KeyCode::Char('A') => {
@@ -1957,5 +2161,166 @@ mod tests {
 
         // cleanup
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- compose lifecycle actions --------------------------------------
+
+    use crate::docker::Item;
+
+    fn compose_row(name: &str, files: &str) -> Item {
+        Item {
+            id: name.into(),
+            name: name.into(),
+            cells: vec![name.into(), "running(2)".into(), "2/2".into(), files.into()],
+            ..Default::default()
+        }
+    }
+
+    /// Point App at the Compose view and seed its rows locally (no daemon).
+    fn seed_compose(app: &mut App, items: Vec<Item>) {
+        app.view = View::Compose;
+        let arg = app.fetch_arg();
+        let view = app.view;
+        app.on_msg(Msg::Data { view, arg, items });
+    }
+
+    fn press(app: &mut App, c: char) {
+        use crossterm::event::{KeyCode, KeyEvent};
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+
+    #[tokio::test]
+    async fn compose_stop_disconnected_warns_without_confirm() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        seed_compose(&mut app, vec![compose_row("shop", "/x/compose.yaml")]);
+        app.compose_action("stop");
+        assert!(app.confirm.is_none());
+        assert!(app.status.starts_with("⚠"), "got: {}", app.status);
+    }
+
+    #[tokio::test]
+    async fn compose_batch_stop_confirms_then_gate_warns() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        seed_compose(
+            &mut app,
+            vec![compose_row("shop", "/x/shop.yml"), compose_row("api", "/x/api.yml")],
+        );
+        app.marked.insert("shop".into());
+        app.marked.insert("api".into());
+
+        app.compose_action("stop");
+        let c = app.confirm.as_ref().expect("confirm dialog");
+        assert_eq!(c.prompt, "stop 2 projects");
+        assert!(
+            matches!(&c.action, super::PendingAction::ComposeBatch { verb, .. } if verb == "stop")
+        );
+
+        // y: the batch runner stops at the disconnected gate (no daemon)
+        press(&mut app, 'y');
+        assert!(app.confirm.is_none());
+        assert!(app.status.starts_with("⚠"), "got: {}", app.status);
+    }
+
+    #[tokio::test]
+    async fn compose_up_without_files_refuses() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        seed_compose(&mut app, vec![compose_row("shop", "")]);
+
+        // single path
+        app.compose_action("up");
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, "up: no compose file recorded for 'shop'");
+
+        // batch path refuses for the same reason
+        app.marked.insert("shop".into());
+        app.compose_action("up");
+        assert_eq!(app.status, "up: no compose file recorded for 'shop'");
+        assert!(app.confirm.is_none());
+    }
+
+    #[tokio::test]
+    async fn compose_down_single_confirms_and_runs_when_connected() {
+        let _guard = ENV_LOCK.lock().await;
+        // Temp DOCKER_CONFIG so the spawned `docker --context default` in the
+        // background task resolves to DOCKER_HOST (dead port), never the
+        // developer's real daemon.
+        let dir = std::env::temp_dir().join(format!("d9cker-compose-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _env = EnvGuard::apply(&[
+            ("DOCKER_HOST", Some("tcp://127.0.0.1:1")),
+            ("DOCKER_CONFIG", Some(dir.to_str().unwrap())),
+            ("DOCKER_CONTEXT", None),
+        ]);
+        let (tx, mut rx) = unbounded_channel();
+        let mut app = App::new(tx, "default".to_string()).await.unwrap();
+        assert!(app.docker.is_some(), "lazy tcp connect");
+        seed_compose(&mut app, vec![compose_row("shop", "/x/compose.yaml")]);
+
+        app.compose_action("down");
+        let c = app.confirm.as_ref().expect("confirm dialog");
+        assert_eq!(c.prompt, "down 'shop'");
+        assert!(matches!(c.action, super::PendingAction::ComposeRun { .. }));
+
+        press(&mut app, 'y');
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, "down shop…");
+
+        // the background CLI run reports back; a dead daemon can only fail,
+        // and compose can't touch anything with /x/compose.yaml nonexistent
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("background compose reports a result");
+        assert!(matches!(got, Some(Msg::Error(_))), "got: {got:?}");
+
+        // cleanup
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compose_stale_marks_cleared() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        seed_compose(&mut app, vec![compose_row("shop", "/x/compose.yaml")]);
+        app.marked.insert("ghost".into());
+        app.compose_action("stop");
+        assert!(app.marked.is_empty(), "stale mark dropped");
+        assert!(app.status.contains("marked rows gone"));
+        assert!(app.confirm.is_none());
+    }
+
+    #[tokio::test]
+    async fn compose_verbs_refused_outside_compose_and_u_still_pages() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        app.view = View::Containers;
+        app.compose_action("up");
+        assert_eq!(app.status, "up: only in Compose view");
+
+        // `u` keeps its half-page-up binding outside the Compose view
+        let arg = app.fetch_arg();
+        let view = app.view;
+        app.on_msg(Msg::Data {
+            view,
+            arg,
+            items: vec![
+                Item { id: "a".into(), name: "a".into(), cells: vec!["a".into()], ..Default::default() },
+                Item { id: "b".into(), name: "b".into(), cells: vec!["b".into()], ..Default::default() },
+                Item { id: "c".into(), name: "c".into(), cells: vec!["c".into()], ..Default::default() },
+            ],
+        });
+        app.selected = 2;
+        app.page_size = 2; // half-page = 1 row
+        press(&mut app, 'u');
+        assert_eq!(app.selected, 1, "half-page up from 2");
     }
 }

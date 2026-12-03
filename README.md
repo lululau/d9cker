@@ -37,7 +37,7 @@ swarm. d9cker puts all of that behind one keystroke each, on any engine, over ss
 | 🧠 **Context-aware tabs** | Services/Nodes appear only on swarm engines. Compose appears only where compose projects exist. The UI adapts to the engine you're on. |
 | 📜 **Live logs** | Stream `logs -f` for any container or service. Follow, scrollback, in-log search (`/`), wrap, save to file. |
 | 📊 **Live stats** | Per-container CPU %, memory, network and block I/O, PIDs — streaming, ~1/sec. |
-| 🧩 **Compose** | Lists projects with their **config-file paths**. View the compose file (`i`) or open it in your editor (`e`) — over ssh for remote engines. |
+| 🧩 **Compose** | Lists projects with their **config-file paths**. Lifecycle from the keyboard: `up -d`, `down`, `stop`, `start`, `restart`, `pull` — single project or batch over marked rows. View the compose file (`i`) or open it in your editor (`e`) — over ssh for remote engines. |
 | 🐝 **Swarm** | Services and nodes; drill into a service's tasks; scale replicas with `+` / `-`. |
 | ⚡ **Lifecycle** | start / stop / restart / pause / unpause / remove, `exec` a shell, `attach`. |
 | 🧹 **Running-first** | Containers default to running-only — exited ones are one key away (`a`) and dimmed when shown, so the list stays readable. |
@@ -80,7 +80,7 @@ Press `?` at any time — help is global and overlays whatever you're looking at
 | `h` / `l`, `Tab` / `S-Tab` | previous / next tab (`Tab` works from *any* mode) |
 | `1`…`9`, `C` | jump straight to a tab · `C` jump to Contexts |
 | `j` / `k`, `g` / `G` | move selection · top / bottom |
-| `u` / `d` | half-page up / down (PgUp/PgDn = full page) |
+| `u` / `d` | half-page up / down (PgUp/PgDn = full page; `u` = compose `up -d` in Compose) |
 | `←` / `→` | scroll horizontally (reveal truncated values) |
 | `/` | filter rows · `o` / `O` sort column / reverse |
 | `Enter` | Containers → **logs** · Services → tasks · Compose → containers · Contexts → **switch** |
@@ -96,9 +96,10 @@ Press `?` at any time — help is global and overlays whatever you're looking at
 | `s` | stop container |
 | `r` | restart container |
 | `S` | start container (`:pause` / `:unpause` too) |
+| `u` / `D` / `P` | compose `up -d` / `down` / `pull` (Compose tab) |
+| marked + `s`/`r`/`S`/`x`, `u`/`D`/`P` in Compose | apply to all marked rows (batch); else current row |
 | `+` / `-` | scale a swarm service |
 | `x` | delete (container / image / volume / network) — asks first |
-| marked + `s`/`r`/`S`/`x` | apply to all marked rows (batch); else current row |
 | `:pull` | pull marked images (or current row) — download only; running containers keep their old image until recreated |
 | `:` | command mode (`co`, `svc`, `nodes`, `ctx`, `pull`, `prune`, `sysprune`, `q`) |
 | `q` / `Ctrl-c` | quit |
@@ -121,11 +122,15 @@ d9cker parses `~/.docker/contexts` itself and resolves each one to an endpoint.
 **Compose without forking the CLI.** `docker compose ls` is a CLI plugin, not an
 Engine API — it aggregates `com.docker.compose.*` container labels client-side.
 d9cker does the same aggregation natively, so the Compose tab costs one API call
-rather than a subprocess on every refresh.
+rather than a subprocess on every refresh. Lifecycle actions (`up`/`down`/…) have
+no Engine API at all, so those do fork the CLI: run in the background with
+captured output, and on `ssh://` contexts executed on the remote host where the
+compose file lives.
 
 **The few honest shell-outs.** Interactive `exec` / `attach` (handing over the real
-TTY), and reading/editing a compose file on a remote host — there is no Engine API
-for the host filesystem, so that goes over ssh.
+TTY), compose lifecycle commands (no Engine API exists for them), and
+reading/editing a compose file on a remote host — there is no Engine API for the
+host filesystem, so that goes over ssh.
 
 ## Reproducing the demo
 
@@ -142,8 +147,8 @@ vhs demo/demo.tape                          # -> demo/d9cker.gif
 Early, but genuinely useful — built and tested against local engines, remote
 `ssh://` dev boxes and a production swarm.
 
-Not done yet: pinning the first column while scrolling, and applying compose
-changes (`up -d`) from the TUI.
+Not done yet: pinning the first column while scrolling, and pausing/unpausing a
+whole compose project from the TUI.
 
 ## License
 

@@ -1252,6 +1252,112 @@ pub async fn compose_count(docker: &Docker) -> usize {
     set.len()
 }
 
+// ---- compose lifecycle (CLI fork) ---------------------------------------
+
+/// Config files recorded for a compose project row (`cells[3]` is the
+/// comma-joined `com.docker.compose.project.config_files` label).
+pub fn compose_files(item: &Item) -> Vec<String> {
+    match item.cells.get(3) {
+        Some(raw) => raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Build the argv for a `docker compose <verb>` against one project.
+/// Local contexts run the CLI plugin locally (`docker --context … compose`);
+/// ssh contexts run it on the remote box, because the compose file lives
+/// there (same route as the compose-file editor). `up` is always detached.
+/// Pure — unit-tested without spawning anything.
+pub fn compose_command_parts(
+    context: &str,
+    host: &str,
+    verb: &str,
+    project: &str,
+    files: &[String],
+) -> (String, Vec<String>) {
+    let tail: Vec<&str> = if verb == "up" {
+        vec!["up", "-d"]
+    } else {
+        vec![verb]
+    };
+    if let Some((target, port)) = contexts::ssh_target(host) {
+        // remote side gets one shell string; quote every interpolated token
+        let mut remote = String::from("docker compose");
+        for f in files {
+            remote.push_str(&format!(" -f {}", contexts::sh_quote(f)));
+        }
+        remote.push_str(&format!(" -p {}", contexts::sh_quote(project)));
+        for t in &tail {
+            remote.push(' ');
+            remote.push_str(t);
+        }
+        let mut args = vec!["-o".to_string(), "BatchMode=yes".to_string()];
+        if let Some(p) = port {
+            args.push("-p".into());
+            args.push(p);
+        }
+        args.push(target);
+        args.push(remote);
+        ("ssh".to_string(), args)
+    } else {
+        let mut args: Vec<String> =
+            vec!["--context".into(), context.to_string(), "compose".into()];
+        for f in files {
+            args.push("-f".into());
+            args.push(f.clone());
+        }
+        args.push("-p".into());
+        args.push(project.to_string());
+        args.extend(tail.iter().map(|s| s.to_string()));
+        ("docker".to_string(), args)
+    }
+}
+
+/// Run a compose lifecycle verb for one project via the CLI plugin. Output is
+/// captured, never shown live; a failure carries the tail of stderr.
+pub async fn compose_action(
+    context: &str,
+    host: &str,
+    verb: &str,
+    project: &str,
+    files: &[String],
+) -> Result<()> {
+    let (program, args) = compose_command_parts(context, host, verb, project, files);
+    let out = tokio::process::Command::new(&program)
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| anyhow!("{program}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    // last two non-empty stderr lines usually carry the actual cause
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut tail: Vec<&str> = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .collect();
+    tail.reverse();
+    let detail = if tail.is_empty() {
+        format!("exit status {}", out.status)
+    } else {
+        let joined = tail.join("; ");
+        if joined.chars().count() > 200 {
+            format!("{}…", joined.chars().take(200).collect::<String>())
+        } else {
+            joined
+        }
+    };
+    Err(anyhow!("{detail}"))
+}
+
 // ---- pull --------------------------------------------------------------
 
 /// Split a display `repo:tag` into pull params. A colon whose tail contains
@@ -1411,6 +1517,110 @@ mod tests {
         assert_eq!(gh.username.as_deref(), Some("u"));
         assert_eq!(gh.password.as_deref(), Some("p"));
         assert!(creds_from_config(&cfg, "quay.io/foo/bar").is_none());
+    }
+
+    #[test]
+    fn compose_files_splits_and_trims() {
+        let mk = |cells: Vec<String>| Item {
+            id: "shop".into(),
+            name: "shop".into(),
+            cells,
+            ..Default::default()
+        };
+        assert_eq!(
+            compose_files(&mk(vec![
+                "shop".into(),
+                "running(3)".into(),
+                "3/3".into(),
+                "/a/one.yml, /b/two.yml".into(),
+            ])),
+            vec!["/a/one.yml", "/b/two.yml"]
+        );
+        assert_eq!(
+            compose_files(&mk(vec!["shop".into(), "exited(1)".into(), "0/1".into(), "".into()])),
+            Vec::<String>::new()
+        );
+        assert_eq!(compose_files(&mk(vec!["shop".into()])), Vec::<String>::new());
+    }
+
+    #[test]
+    fn compose_command_local_and_multi_file() {
+        let (program, args) = compose_command_parts(
+            "default",
+            "unix:///var/run/docker.sock",
+            "up",
+            "shop",
+            &["/a/one.yml".into(), "/b/two.yml".into()],
+        );
+        assert_eq!(program, "docker");
+        assert_eq!(
+            args,
+            vec![
+                "--context",
+                "default",
+                "compose",
+                "-f",
+                "/a/one.yml",
+                "-f",
+                "/b/two.yml",
+                "-p",
+                "shop",
+                "up",
+                "-d",
+            ]
+        );
+    }
+
+    #[test]
+    fn compose_command_without_files_omits_f() {
+        let (program, args) =
+            compose_command_parts("srv", "unix:///run/docker.sock", "down", "shop", &[]);
+        assert_eq!(program, "docker");
+        assert_eq!(
+            args,
+            vec!["--context", "srv", "compose", "-p", "shop", "down"]
+        );
+    }
+
+    #[test]
+    fn compose_command_ssh_runs_on_remote_host() {
+        let (program, args) = compose_command_parts(
+            "devbox",
+            "ssh://alice@server.example.com:2222",
+            "stop",
+            "shop",
+            &["/srv/compose.yaml".into()],
+        );
+        assert_eq!(program, "ssh");
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-p",
+                "2222",
+                "alice@server.example.com",
+                "docker compose -f '/srv/compose.yaml' -p 'shop' stop",
+            ]
+        );
+        // no port in the endpoint → no -p flag
+        let (program, args) = compose_command_parts(
+            "devbox",
+            "ssh://alice@server.example.com",
+            "pull",
+            "shop",
+            &[],
+        );
+        assert_eq!(program, "ssh");
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "alice@server.example.com",
+                "docker compose -p 'shop' pull",
+            ]
+        );
     }
 
     #[tokio::test]

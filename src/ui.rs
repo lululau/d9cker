@@ -391,7 +391,7 @@ fn state_color(view: View, col: usize, v: &str) -> Option<Color> {
     use crate::docker::View::*;
     let is_state = matches!(
         (view, col),
-        (Containers, 3) | (Nodes, 2) | (ServiceTasks, 3) | (StackTasks, 4)
+        (Containers, 3) | (Nodes, 2) | (ServiceTasks, 3) | (StackTasks, 4) | (Compose, 1)
     );
     if !is_state {
         return None;
@@ -687,7 +687,9 @@ fn view_hint(view: View) -> &'static str {
         View::Nodes => "i inspect",
         View::Volumes => "i inspect · x del · Ctrl-r refresh sizes · m mark · M all · U none · T invert",
         View::Networks => "i inspect · x del · m mark · M all · U none · T invert",
-        View::Compose => "Enter containers · p peek · i view compose file · e edit compose file",
+        View::Compose => {
+            "Enter containers · i file · e edit · u up · D down · s stop · S start · r restart · P pull · m mark · M all · U none · T invert"
+        }
         View::Contexts => "Enter switch context",
         View::ServiceTasks => "Esc back · l logs · i inspect",
         View::Stacks => "Enter tasks",
@@ -700,7 +702,10 @@ fn render_help(f: &mut Frame, area: Rect) {
     let lines = vec![
         help_line("Navigation", ""),
         help_line("  j / k, ↓ / ↑", "move selection"),
-        help_line("  u / d", "half-page up / down  (PgUp/PgDn = full page)"),
+        help_line(
+            "  u / d",
+            "half-page up / down (PgUp/PgDn full page; u = compose up in Compose)",
+        ),
         help_line("  g / G", "top / bottom"),
         help_line("  ← / →", "scroll horizontally (see truncated content)"),
         help_line("  h / l", "previous / next tab"),
@@ -737,6 +742,10 @@ fn render_help(f: &mut Frame, area: Rect) {
         help_line("  r", "restart container"),
         help_line("  S", "start container"),
         help_line("  s/r/S/x", "batch when marked; else current row"),
+        help_line(
+            "  u / D / s / S / r / P",
+            "compose up -d / down / stop / start / restart / pull (Compose; batch when marked)",
+        ),
         help_line("  :pause", "pause a container"),
         help_line("  :unpause", "unpause a container"),
         help_line("  x", "delete resource (container/image/volume/network)"),
