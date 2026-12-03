@@ -21,6 +21,7 @@ use bollard::query_parameters::{
 };
 use bollard::{Docker, API_DEFAULT_VERSION};
 use futures::stream::{BoxStream, StreamExt};
+use futures::FutureExt;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -1037,6 +1038,72 @@ pub fn log_stream(docker: &Docker, view: View, id: &str, tail: u32) -> BoxStream
         View::Services => docker.service_logs(id, Some(opts)).map(fmt_log).boxed(),
         _ => docker.logs(id, Some(opts)).map(fmt_log).boxed(),
     }
+}
+
+/// Merged follow-stream of every container in a compose project — the native
+/// equivalent of `docker compose logs -f`. Each line is prefixed with the
+/// service name like the compose CLI does; across containers lines interleave
+/// in arrival order. There is no Engine API for "project logs", but the
+/// project is just a container label, so fan out and merge client-side.
+pub fn compose_log_stream(
+    docker: &Docker,
+    project: &str,
+    tail: u32,
+) -> BoxStream<'static, String> {
+    let docker = docker.clone();
+    let project = project.to_string();
+    async move {
+        let opts = ListContainersOptionsBuilder::default().all(true).build();
+        let Ok(cs) = docker.list_containers(Some(opts)).await else {
+            return futures::stream::empty::<String>().boxed();
+        };
+        let tail = tail.to_string();
+        let mut streams: Vec<BoxStream<'static, String>> = Vec::new();
+        for c in cs {
+            let labels = c.labels.clone().unwrap_or_default();
+            if labels.get("com.docker.compose.project").map(String::as_str) != Some(&project) {
+                continue;
+            }
+            let svc = labels
+                .get("com.docker.compose.service")
+                .cloned()
+                .or_else(|| {
+                    c.names.clone().unwrap_or_default().into_iter().next().map(|n| {
+                        n.trim_start_matches('/').to_string()
+                    })
+                })
+                .unwrap_or_else(|| "container".to_string());
+            let log_opts = LogsOptionsBuilder::default()
+                .follow(true)
+                .stdout(true)
+                .stderr(true)
+                .tail(tail.as_str())
+                .timestamps(true)
+                .build();
+            let id = c.id.clone().unwrap_or_default();
+            streams.push(
+                docker
+                    .logs(&id, Some(log_opts))
+                    .map(move |item| {
+                        let line = fmt_log(item);
+                        if line.is_empty() {
+                            line
+                        } else {
+                            format!("[{svc}] {line}")
+                        }
+                    })
+                    .boxed(),
+            );
+        }
+        if streams.is_empty() {
+            futures::stream::iter(vec![format!("⚠ no containers found for '{project}'")]).boxed()
+        } else {
+            futures::stream::select_all(streams).boxed()
+        }
+    }
+    .into_stream()
+    .flatten()
+    .boxed()
 }
 
 // ---- live container stats ----------------------------------------------

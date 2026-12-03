@@ -688,7 +688,7 @@ fn view_hint(view: View) -> &'static str {
         View::Volumes => "i inspect · x del · Ctrl-r refresh sizes · m mark · M all · U none · T invert",
         View::Networks => "i inspect · x del · m mark · M all · U none · T invert",
         View::Compose => {
-            "Enter containers · i file · e edit · u up · D down · s stop · S start · r restart · P pull · m mark · M all · U none · T invert"
+            "Enter containers · L logs · i file · e edit · u up · D down · s stop · S start · r restart · P pull · m mark · M all · U none · T invert"
         }
         View::Contexts => "Enter switch context",
         View::ServiceTasks => "Esc back · l logs · i inspect",
@@ -746,6 +746,7 @@ fn render_help(f: &mut Frame, area: Rect) {
             "  u / D / s / S / r / P",
             "compose up -d / down / stop / start / restart / pull (Compose; batch when marked)",
         ),
+        help_line("  L", "follow logs of all containers in the project (Compose)"),
         help_line("  :pause", "pause a container"),
         help_line("  :unpause", "unpause a container"),
         help_line("  x", "delete resource (container/image/volume/network)"),

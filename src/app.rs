@@ -104,7 +104,7 @@ pub enum Msg {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Table,
     Peek,
@@ -784,8 +784,37 @@ impl App {
         let Some(docker) = self.docker_or_warn() else {
             return;
         };
-        let mut stream = docker::log_stream(&docker, self.view, &id, 500);
+        let stream = docker::log_stream(&docker, self.view, &id, 500);
+        self.open_logs(title, stream);
+    }
 
+    /// Follow the merged logs of every container in the selected compose
+    /// project — the native stand-in for `docker compose logs -f` (the
+    /// project is just a container label, so fan out and merge client-side).
+    fn start_compose_logs(&mut self) {
+        if self.view != View::Compose {
+            self.status = "L: only in Compose (logs)".into();
+            return;
+        }
+        let Some(it) = self.selected_item() else {
+            return;
+        };
+        let project = it.id.clone();
+        let Some(docker) = self.docker_or_warn() else {
+            return;
+        };
+        let stream = docker::compose_log_stream(&docker, &project, 500);
+        self.open_logs(format!("compose:{project}"), stream);
+    }
+
+    /// Common tail of both log entrypoints: abort any previous stream, reset
+    /// the viewer, enter Logs mode, and forward lines into the app loop.
+    fn open_logs(
+        &mut self,
+        title: String,
+        mut stream: futures::stream::BoxStream<'static, String>,
+    ) {
+        self.stop_logs();
         self.logs.clear();
         self.log_scroll = 0;
         self.log_follow = true;
@@ -1699,6 +1728,7 @@ impl App {
                     self.status = "P: only in Compose (pull)".into();
                 }
             }
+            KeyCode::Char('L') => self.start_compose_logs(),
             KeyCode::Char('+') | KeyCode::Char('=') => self.scale(1),
             KeyCode::Char('-') => self.scale(-1),
             KeyCode::Char('A') => {
@@ -2322,5 +2352,60 @@ mod tests {
         app.page_size = 2; // half-page = 1 row
         press(&mut app, 'u');
         assert_eq!(app.selected, 1, "half-page up from 2");
+    }
+
+    #[tokio::test]
+    async fn compose_logs_disconnected_warns_and_stays_in_table() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        seed_compose(&mut app, vec![compose_row("shop", "/x/compose.yaml")]);
+        press(&mut app, 'L');
+        assert_eq!(app.mode, super::Mode::Table);
+        assert!(app.logs.is_empty());
+        assert!(app.status.starts_with("⚠"), "got: {}", app.status);
+    }
+
+    #[tokio::test]
+    async fn compose_logs_connected_opens_log_mode_and_stream_ends() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("d9cker-clog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _env = EnvGuard::apply(&[
+            ("DOCKER_HOST", Some("tcp://127.0.0.1:1")),
+            ("DOCKER_CONFIG", Some(dir.to_str().unwrap())),
+            ("DOCKER_CONTEXT", None),
+        ]);
+        let (tx, mut rx) = unbounded_channel();
+        let mut app = App::new(tx, "default".to_string()).await.unwrap();
+        assert!(app.docker.is_some(), "lazy tcp connect");
+        seed_compose(&mut app, vec![compose_row("shop", "/x/compose.yaml")]);
+
+        press(&mut app, 'L');
+        assert_eq!(app.mode, super::Mode::Logs);
+        assert_eq!(app.log_title, "compose:shop");
+        assert!(app.log_follow);
+
+        // dead daemon: the container listing fails, the merged stream ends
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("log task reports back");
+        assert!(matches!(got, Some(Msg::LogEnded)), "got: {got:?}");
+
+        // cleanup
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compose_logs_refused_outside_compose() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = force_bad_docker_host();
+        let (mut app, _rx) = disconnected_app().await;
+        app.view = View::Containers;
+        press(&mut app, 'L');
+        assert_eq!(app.mode, super::Mode::Table);
+        assert_eq!(app.status, "L: only in Compose (logs)");
     }
 }

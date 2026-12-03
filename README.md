@@ -37,7 +37,7 @@ swarm. d9cker puts all of that behind one keystroke each, on any engine, over ss
 | 🧠 **Context-aware tabs** | Services/Nodes appear only on swarm engines. Compose appears only where compose projects exist. The UI adapts to the engine you're on. |
 | 📜 **Live logs** | Stream `logs -f` for any container or service. Follow, scrollback, in-log search (`/`), wrap, save to file. |
 | 📊 **Live stats** | Per-container CPU %, memory, network and block I/O, PIDs — streaming, ~1/sec. |
-| 🧩 **Compose** | Lists projects with their **config-file paths**. Lifecycle from the keyboard: `up -d`, `down`, `stop`, `start`, `restart`, `pull` — single project or batch over marked rows. View the compose file (`i`) or open it in your editor (`e`) — over ssh for remote engines. |
+| 🧩 **Compose** | Lists projects with their **config-file paths**. Lifecycle from the keyboard: `up -d`, `down`, `stop`, `start`, `restart`, `pull` — single project or batch over marked rows. `L` follows the merged logs of every container in the project. View the compose file (`i`) or open it in your editor (`e`) — over ssh for remote engines. |
 | 🐝 **Swarm** | Services and nodes; drill into a service's tasks; scale replicas with `+` / `-`. |
 | ⚡ **Lifecycle** | start / stop / restart / pause / unpause / remove, `exec` a shell, `attach`. |
 | 🧹 **Running-first** | Containers default to running-only — exited ones are one key away (`a`) and dimmed when shown, so the list stays readable. |
@@ -97,6 +97,7 @@ Press `?` at any time — help is global and overlays whatever you're looking at
 | `r` | restart container |
 | `S` | start container (`:pause` / `:unpause` too) |
 | `u` / `D` / `P` | compose `up -d` / `down` / `pull` (Compose tab) |
+| `L` | follow merged logs of every container in the selected compose project |
 | marked + `s`/`r`/`S`/`x`, `u`/`D`/`P` in Compose | apply to all marked rows (batch); else current row |
 | `+` / `-` | scale a swarm service |
 | `x` | delete (container / image / volume / network) — asks first |
